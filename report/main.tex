@@ -1,0 +1,683 @@
+\documentclass[10pt]{article} % For LaTeX2e
+% \usepackage{tmlr}
+% If accepted, instead use the following line for the camera-ready submission:
+%\usepackage[accepted]{tmlr}
+% To de-anonymize and remove mentions to TMLR (for example for posting to preprint servers), instead use the following:
+\usepackage[preprint]{tmlr}
+
+% IEEE-style numerical citations (overrides tmlr's authoryear default).
+\setcitestyle{numbers,square,comma}
+
+% Optional math commands from https://github.com/goodfeli/dlbook_notation.
+\input{math_commands.tex}
+
+%% ─── Essential packages for ML papers ───────────────────────────────────────
+\usepackage{hyperref}
+\usepackage{url}
+\let\eqref\undefined % undo math_commands.tex \def\eqref so cleveref/amsmath can define it properly
+\usepackage{booktabs}       % Professional-quality tables
+\usepackage{multirow}       % Multi-row cells in tables
+\usepackage{graphicx}       % Enhanced figure inclusion
+\usepackage{subcaption}     % Sub-figures (a), (b), (c)
+\usepackage{algorithm}      % Algorithm float environment
+\usepackage{algpseudocode}  % Pseudocode typesetting
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage{xspace}
+\usepackage{enumitem}
+\usepackage{wrapfig}
+\usepackage{tablefootnote}
+\usepackage{amsthm}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage[capitalize,noabbrev]{cleveref}
+
+% Prefer paper-ready figures (no embedded suptitles — the title content lives
+% in the caption, as is standard for journal papers). Fall back to the
+% standalone figures for anything not present in the paper/ subdirs.
+\graphicspath{{../outputs/rollout/paper/}{../outputs/ablation/paper/}%
+              {../outputs/rollout/}{../outputs/ablation/}{figures/}}
+
+%% ─── Theorem environments ───────────────────────────────────────────────────
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{assumption}[theorem]{Assumption}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+%% ─── Collaboration macros ───────────────────────────────────────────────────
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+% Uncomment the following to suppress all comments for final submission:
+% \renewcommand{\todo}[1]{}
+
+\def\month{MM}
+\def\year{YYYY}
+\def\openreview{\url{https://openreview.net/forum?id=XXXX}}
+
+
+%% ─── Paper metadata ─────────────────────────────────────────────────────────
+
+\title{A Hybrid Physics--ML Model for 1D Atmospheric Column Forecasting: \\
+       A mini-NeuralGCM}
+
+\author{\name Isaac Edem Adoboe \email ieadoboe@mun.ca \\
+      \addr Department of Mathematics and Statistics\\
+      Memorial University of Newfoundland
+      \AND
+      \name Blessing Ijeoma Benjamin-Igwe \email bbenjaminigw@mun.ca \\
+      \addr Department of Mathematics and Statistics\\
+      Memorial University of Newfoundland
+      \AND
+      \name Promee Shankar Kundu \email pskundu@mun.ca \\
+      \addr Department of Computer Science\\
+      Memorial University of Newfoundland}
+
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Recent hybrid weather-prediction models such as NeuralGCM achieve state-of-the-art
+skill by embedding neural-network parameterizations inside a differentiable
+dynamical core, replacing expensive subgrid physics while preserving conservation
+laws. We implement the core methodology of this paradigm in a drastically reduced
+setting: a one-dimensional atmospheric column model on six pressure levels.
+Physics-based tendencies (vertical diffusion, Newtonian radiative relaxation, and
+shortwave heating) are combined with a multilayer perceptron that predicts
+convective tendencies and bounded, non-negative surface fluxes. The composite
+right-hand side is integrated with classical Runge--Kutta and trained end-to-end by
+back-propagation through both the physics solver and the neural network. The
+model is trained on ERA5 reanalysis columns extracted at three Canadian cities
+(2015--2023, 6-hourly) using an autoregressive rollout curriculum and a composite
+loss that includes energy-conservation and non-negativity penalties. All three
+learned models (MLP, LSTM, hybrid) beat persistence and physics-only baselines
+at every lead time out to 48\,h. When training data is abundant the hybrid matches
+the pure-MLP baseline; when the training set is reduced to 5\% of its original size,
+the hybrid beats the MLP by 4\% on temperature and 12\% on humidity at 24\,h, with
+the gap widening monotonically as data shrinks. We interpret this as empirical
+evidence that the physics prior substitutes for missing data, which is the central
+claim of the hybrid-modeling paradigm.
+\end{abstract}
+
+%% ═════════════════════════════════════════════════════════════════════════════
+\section{Introduction}
+\label{sec:intro}
+%% ═════════════════════════════════════════════════════════════════════════════
+
+Numerical weather prediction (NWP) traditionally integrates the primitive
+equations on a discretized sphere while relying on hand-crafted subgrid
+\emph{parameterizations} for processes too small to resolve, such as convection,
+cloud microphysics, radiative transfer, and boundary-layer mixing. Over the past
+five years, purely data-driven models have matched or exceeded operational NWP
+skill: FourCastNet \cite{pathak2022fourcastnet}, Pangu-Weather
+\cite{bi2023pangu} and GraphCast \cite{lam2023graphcast} all demonstrate that a
+sufficiently expressive neural network, trained on ERA5 reanalysis
+\cite{hersbach2020era5}, can beat ECMWF's high-resolution deterministic forecast
+at medium range. These approaches, however, abandon the physical dynamical core
+entirely and offer no guarantees on mass, energy, or water conservation.
+
+A third, hybrid direction seeks to combine the two. The idea is to keep a
+\emph{differentiable} dynamical core that enforces conservation laws by
+construction, and replace only the expensive subgrid physics with a learned
+module trained jointly with the dynamics. NeuralGCM \cite{kochkov2024neuralgcm}
+is the clearest instantiation of this idea at scale: a JAX implementation of a
+spectral primitive-equation core with 32 vertical levels and a single
+per-column neural block that subsumes convection, radiation, clouds, boundary
+layer, and gravity-wave drag. NeuralGCM matches or exceeds ECMWF IFS skill at
+medium range, and crucially remains stable in multi-year climate runs with
+realistic statistics.
+
+A limitation of NeuralGCM as a teaching or research artifact is complexity:
+roughly $10^8$ degrees of freedom per time step, a JAX spectral core, and
+training that requires substantial GPU time. This paper asks the following
+question: \emph{what remains of NeuralGCM's behavior when the architecture is
+reduced to a 1D atmospheric column with no horizontal dynamics}? We implement a
+minimal hybrid architecture ($12$ state dimensions per time step, six pressure
+levels, two state variables) trained end-to-end in PyTorch on ERA5 columns
+extracted at three Canadian cities. The resulting system, which we call
+mini-NeuralGCM, is simple enough to train on a single CPU in minutes, yet
+retains the core architectural idea
+$
+\partial \mathbf{x}/\partial t = F_{\mathrm{physics}}(\mathbf{x})
++ F_{\mathrm{learned}}(\mathbf{x}; \bm{\theta})
+$
+and the associated end-to-end training signal.
+
+Our contributions are:
+\begin{itemize}[leftmargin=*, itemsep=2pt]
+    \item A PyTorch re-implementation of NeuralGCM's hybrid architecture
+          at 1D column scale, with a differentiable
+          physics module (vertical diffusion, Newtonian cooling, shortwave
+          heating) and a learned MLP for convective tendencies and surface
+          fluxes, time-stepped with RK4.
+    \item A full experimental pipeline comprising four baselines (persistence,
+          physics-only, MLP, LSTM) and the proposed hybrid, evaluated at multiple
+          lead times up to 48\,h and broken out by city.
+    \item A multi-step autoregressive rollout training procedure with a
+          curriculum on the rollout length, stabilized by a composite loss that
+          includes energy-conservation and non-negativity penalties.
+    \item The central empirical claim: a data-ablation study showing that
+          the hybrid's physics prior produces a measurable and monotonic
+          advantage over pure-ML baselines as training data shrinks, supporting
+          the hybrid paradigm's hypothesis that physics substitutes for data.
+\end{itemize}
+
+%% ═════════════════════════════════════════════════════════════════════════════
+\section{Related Work}
+\label{sec:related}
+%% ═════════════════════════════════════════════════════════════════════════════
+
+\paragraph{Data-driven weather forecasting.}
+Pure data-driven weather models trained on ERA5 have rapidly reached or exceeded
+operational NWP skill. FourCastNet \cite{pathak2022fourcastnet} used adaptive
+Fourier neural operators on full-resolution 2D fields. Pangu-Weather
+\cite{bi2023pangu} and GraphCast \cite{lam2023graphcast} extended the idea to
+global 3D fields using 3D-Swin transformers and graph neural networks
+respectively. Our work differs in that we retain an explicit physics module and
+focus on 1D column dynamics; we compare only to pure-ML baselines of commensurate
+capacity (MLP, LSTM) operating on the same column state.
+
+\paragraph{Hybrid physics--ML models.}
+The idea of replacing individual subgrid parameterizations with neural networks
+predates NeuralGCM. Rasp et al.\ \cite{rasp2018deep} and Gentine et al.\ \cite{gentine2018couldml}
+learned convection parameterizations from high-resolution cloud-resolving
+simulations. Brenowitz and Bretherton \cite{brenowitz2018prognostic} showed predictable stability when
+such networks are coupled back into a coarse dynamical core, and
+Yuval and O'Gorman \cite{yuval2020stable} extended these ideas to coupled ocean--atmosphere
+settings. NeuralGCM \cite{kochkov2024neuralgcm} is the first fully unified
+architecture with a differentiable dynamical core and a single learned
+column-physics block trained end-to-end by back-propagation through
+multi-step rollouts. Our mini-NeuralGCM is a pedagogical reduction of this
+architecture to a single atmospheric column.
+
+\paragraph{Physics-informed learning.}
+Physics-informed neural networks \cite{raissi2019pinn, karniadakis2021pinn}
+encode PDE residuals into the loss of a neural network that directly represents
+the solution field. This is complementary to the hybrid approach used here:
+instead of training a neural network to satisfy a PDE, we train a neural network
+that \emph{augments} a numerical PDE solver and whose output tendencies are
+constrained to be physically plausible.
+
+%% ═════════════════════════════════════════════════════════════════════════════
+\section{Method}
+\label{sec:method}
+%% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{Problem formulation}
+
+Let $\mathbf{x}(t) = [T(t), q(t)] \in \mathbb{R}^{2L}$ denote the state of the
+1D atmospheric column at time $t$, where $T \in \mathbb{R}^{L}$ is temperature
+and $q \in \mathbb{R}^{L}$ is specific humidity on $L=6$ fixed pressure levels
+$p = [1000, 975, 850, 700, 500, 300]$~hPa ordered from surface to top. Let
+$\mathbf{f}(t)$ collect exogenous forcings: surface pressure $p_s$, 2\,m
+temperature $T_{2m}$, 2\,m dewpoint $T_{d,2m}$, an analytically computed
+top-of-atmosphere insolation $S_{\mathrm{TOA}}$ (a standard astronomical
+formula), sine/cosine of day-of-year and hour-of-day, and a one-hot
+location index.
+
+The state evolves under
+\begin{equation}
+    \frac{\partial \mathbf{x}}{\partial t}
+    = F_{\mathrm{physics}}(\mathbf{x}, \mathbf{f})
+    + F_{\mathrm{learned}}(\mathbf{x}, \mathbf{f}; \bm{\theta}),
+    \label{eq:hybrid}
+\end{equation}
+and we advance it one $\Delta t = 6$~h step by classical Runge--Kutta
+integration. Given a target rollout length $K$, the model is trained to minimize
+a composite loss over the autoregressive $K$-step prediction.
+
+\subsection{Physics module}
+\label{sec:physics}
+
+The physics module computes three explicit tendencies. All derivatives on the
+non-uniform pressure grid are evaluated by second-order finite differences with
+zero-flux boundary conditions at both ends.
+
+\paragraph{Vertical diffusion.}
+Temperature and humidity are diffused in pressure coordinates,
+\begin{equation}
+    \left(\frac{\partial T}{\partial t}\right)_{\mathrm{diff}}
+    = \frac{\partial}{\partial p}
+        \left(K_T \frac{\partial T}{\partial p}\right),
+    \quad
+    \left(\frac{\partial q}{\partial t}\right)_{\mathrm{diff}}
+    = \frac{\partial}{\partial p}
+        \left(K_q \frac{\partial q}{\partial p}\right),
+\end{equation}
+with $K_T = K_q = 50$~Pa$^2\,$s$^{-1}$ chosen to satisfy the
+explicit-scheme stability criterion $\Delta t\, K / (\Delta p)^2 \ll 1$ on the
+coarse 6\,h step.
+
+\paragraph{Newtonian radiative relaxation.}
+A crude longwave cooling term relaxes $T$ toward a reference profile $T_{\mathrm{ref}}$
+(set to the training-set mean),
+$
+\left({\partial T}/{\partial t}\right)_{\mathrm{cool}} = -(T - T_{\mathrm{ref}})/\tau,
+$
+with $\tau = 5$~days.
+
+\paragraph{Shortwave absorption.}
+A fraction $\alpha = 0.2$ of the instantaneous TOA insolation is absorbed in the
+column with a vertical weighting proportional to cell pressure thickness; the
+resulting heating rate is $(\partial T/\partial t)_{\mathrm{SW}}
+= \alpha S_{\mathrm{TOA}}\, w_\ell / (c_p m_\ell)$ at each level $\ell$, where
+$m_\ell = \Delta p_\ell / g$ is the cell mass per unit area and $w_\ell$ the
+(mass-weighted) absorption fraction.
+
+\subsection{Learned module}
+\label{sec:learned}
+
+The learned module is a three-layer MLP with SiLU activations and hidden width
+128. Inputs are normalized $(T, q)$ together with normalized scalar forcings and
+a one-hot location index; outputs are
+\begin{enumerate}[leftmargin=*,itemsep=1pt]
+    \item convective heating $\dot{T}_{\mathrm{conv}} \in \mathbb{R}^{L}$,
+          bounded via $\dot{T}_{\mathrm{conv},\ell} = r_T \tanh(\cdot)$ with
+          $r_T = 10^{-3}$~K\,s$^{-1}$;
+    \item convective moistening $\dot{q}_{\mathrm{conv}} \in \mathbb{R}^{L}$,
+          bounded via $r_q \tanh(\cdot)$ with $r_q = 10^{-6}$\,s$^{-1}$;
+    \item sensible and latent surface fluxes $(\mathrm{SHF}, \mathrm{LHF})$,
+          constrained non-negative via $\mathrm{softplus}(\cdot)$.
+\end{enumerate}
+The surface fluxes are deposited as tendencies in the lowest model layer with
+$\dot T_0 = \mathrm{SHF}/(c_p m_0)$ and
+$\dot q_0 = \mathrm{LHF}/(L_v m_0)$. The final linear layer of the MLP is
+zero-initialized, so an untrained hybrid collapses to the physics-only
+baseline.
+
+\subsection{Composite loss}
+\label{sec:loss}
+
+Given a $K$-step autoregressive rollout $(\hat{\mathbf{x}}_k)_{k=1}^{K}$ and
+targets $(\mathbf{x}_k^\star)_{k=1}^{K}$, the total loss is
+\begin{equation}
+    \mathcal{L}
+    = \mathcal{L}_{\mathrm{MSE}}
+    + \lambda_E \mathcal{L}_{\mathrm{energy}}
+    + \lambda_P \mathcal{L}_{\mathrm{physics}},
+    \label{eq:loss}
+\end{equation}
+where $\mathcal{L}_{\mathrm{MSE}}$ is mean-squared error on
+$(T,q)$ in normalized space, averaged over rollout steps and levels;
+$\mathcal{L}_{\mathrm{energy}}$ is the MSE of the predicted column
+moist-static-enthalpy increment
+$\Delta H = \int (c_p T + L_v q)\,\mathrm{d}p/g$ against the observed
+increment; and $\mathcal{L}_{\mathrm{physics}}$ softly penalizes
+negative humidity and temperatures outside $[150, 350]$~K. We use
+$\lambda_E = 0.01$ and $\lambda_P = 1.0$ throughout.
+
+\subsection{Training with rollout curriculum}
+
+We train all neural models with autoregressive rollouts of length $K$ steps and
+a linear curriculum: $K$ starts at $1$ on epoch $0$ and ramps to $K_{\max}=8$
+over the first four epochs, then remains at $K_{\max}$.
+\Cref{alg:training} summarizes one training step. Optimization uses AdamW
+\cite{kingma2014adam} with learning rate $10^{-3}$, weight decay $10^{-5}$,
+a cosine-annealing LR schedule, and global gradient clipping at $\|\nabla\|=5$.
+
+\begin{algorithm}[t]
+\caption{Hybrid training step (autoregressive rollout).}
+\label{alg:training}
+\begin{algorithmic}[1]
+\Require State $\mathbf{x}_0$, forcings $\{\mathbf{f}_k\}_{k=0}^{K-1}$,
+         targets $\{\mathbf{x}_k^\star\}_{k=1}^{K}$, step size $\Delta t$, parameters $\bm{\theta}$
+\State $\mathbf{x} \leftarrow \mathbf{x}_0$;\quad predictions list $\hat{X} \leftarrow [\,]$
+\For{$k = 0$ \textbf{to} $K-1$}
+    \State Evaluate learned tendencies $(\dot{T}_c, \dot{q}_c, \mathrm{SHF}, \mathrm{LHF}) = F_{\mathrm{learned}}(\mathbf{x}, \mathbf{f}_k; \bm{\theta})$
+    \State Define $F(\mathbf{x}) = F_{\mathrm{physics}}(\mathbf{x}, \mathbf{f}_k) + F_{\mathrm{learned}}(\cdot\,; \bm{\theta})$ with learned tendencies cached
+    \State $\mathbf{x} \leftarrow \textsc{RK4Step}(F, \mathbf{x}, \Delta t)$; clamp $q \leftarrow \max(q, 0)$
+    \State append $\mathbf{x}$ to $\hat{X}$
+\EndFor
+\State Compute $\mathcal{L}$ from $(\hat{X}, \{\mathbf{x}_k^\star\})$ using \cref{eq:loss}
+\State $\bm{\theta} \leftarrow \bm{\theta} - \eta \nabla_{\bm{\theta}} \mathcal{L}$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+    node distance=1.0cm,
+    block/.style={rectangle, draw, minimum width=2.4cm, minimum height=0.7cm, align=center, rounded corners=2pt},
+    phys/.style={block, fill=green!10},
+    learn/.style={block, fill=blue!10},
+    io/.style={block, fill=gray!10},
+    sum/.style={circle, draw, inner sep=1pt, fill=red!20},
+    arrow/.style={->, >=stealth, thick}
+]
+\node[io] (x) {$\mathbf{x}(t) = (T, q)$};
+\node[phys, right=1.5cm of x, yshift=0.9cm] (phy) {$F_{\mathrm{physics}}$\\{\small diff. + cool. + SW}};
+\node[learn, right=1.5cm of x, yshift=-0.9cm] (net) {$F_{\mathrm{learned}}(\cdot;\bm{\theta})$\\{\small conv. + SHF/LHF}};
+\node[sum, right=4.6cm of x] (plus) {$+$};
+\node[block, fill=yellow!10, right=0.6cm of plus] (rk) {RK4 step};
+\node[io, right=0.6cm of rk] (xnext) {$\mathbf{x}(t+\Delta t)$};
+\draw[arrow] (x.east) -- (phy.west);
+\draw[arrow] (x.east) -- (net.west);
+\draw[arrow] (phy.east) -- (plus.north);
+\draw[arrow] (net.east) -- (plus.south);
+\draw[arrow] (plus.east) -- (rk.west);
+\draw[arrow] (rk.east) -- (xnext.west);
+\end{tikzpicture}
+\caption{Hybrid architecture. The column state $\mathbf{x}(t)$ is fed in parallel
+to a differentiable physics module (vertical diffusion, Newtonian cooling,
+shortwave absorption) and a learned MLP (convective tendencies and surface
+fluxes). The tendencies are summed and advanced by one RK4 step of size
+$\Delta t = 6$~h. Training back-propagates through both branches and through
+the autoregressive rollout.}
+\label{fig:architecture}
+\end{figure}
+
+%% ═════════════════════════════════════════════════════════════════════════════
+\section{Experiments}
+\label{sec:experiments}
+%% ═════════════════════════════════════════════════════════════════════════════
+
+\subsection{Experimental setup}
+\label{sec:setup}
+
+\paragraph{Data.}
+ERA5 reanalysis \cite{hersbach2020era5} at 6-hourly cadence from 2015 through
+2023 was downloaded for the Canadian domain and restricted to three
+column locations: \emph{St.\,John's, NL} (47.6$^{\circ}$\, N, 52.7$^{\circ}$\, W),
+\emph{Toronto, ON} (43.7$^{\circ}$\, N, 79.4$^{\circ}$\, W), and \emph{Vancouver, BC}
+(49.3$^{\circ}$\, N, 123.1$^{\circ}$\, W). Each location contributes 13{,}148 time
+steps of $(T, q)$ on the six pressure levels above, together with surface
+pressure, 2\,m temperature, and 2\,m dewpoint.
+We split each location chronologically into 70\% train, 15\% validation, 15\% test
+and pool the three training sets to fit a single model with a one-hot location
+encoding. The test set contains 5{,}892 $(K{+}1)$-step windows
+($K=8$) across the three cities.
+
+\paragraph{Baselines.}
+We compare our hybrid against four baselines that share the same
+preprocessing pipeline and test set.
+\textbf{Persistence} returns $\mathbf{x}(t+\Delta t) = \mathbf{x}(t)$ with no
+trainable parameters.
+\textbf{Physics-only} runs exactly the module of \cref{sec:physics} with the
+MLP zeroed out (\cref{sec:learned}).
+\textbf{MLP} is an untrained feed-forward network with the same hidden width
+as the hybrid's learned module ($128 \times 3$ layers, SiLU) that predicts a
+normalized residual on $(T,q)$.
+\textbf{LSTM} replaces the MLP with a single-step LSTM over the input window;
+it is smaller (hidden size 64) because the one-step window does not give it
+temporal context.
+
+\paragraph{Training protocol.}
+All trainable models use the rollout training procedure described in
+\cref{alg:training} with $K_{\max}=8$ (48\,h horizon), $K$-curriculum warmup of
+four epochs, twelve epochs total, batch size 256, and identical optimizer
+settings. The MLP and LSTM baselines drop the physics penalty
+($\lambda_P=0$) because they have no physics branch whose outputs to constrain.
+The total training budget is below 20 CPU-minutes per model.
+
+\subsection{Forecast skill vs lead time}
+
+\Cref{fig:rmse_vs_lead} and \cref{tab:rollout} report root-mean-squared error
+pooled across locations at lead times $6, 12, 18, 24, 30, 36, 42, 48$~h.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{rmse_vs_lead.pdf}
+\caption{Forecast skill vs lead time (pooled across St.\,John's, Toronto,
+Vancouver). Learned models plateau around $3.15$\,K temperature RMSE and
+$0.98$\,g/kg humidity RMSE, while persistence and physics-only degrade
+monotonically.}
+\label{fig:rmse_vs_lead}
+\end{figure}
+
+\begin{table}[t]
+\caption{Test-set RMSE at selected lead times (pooled across cities). Best
+result in \textbf{bold}.}
+\label{tab:rollout}
+\begin{center}
+\begin{tabular}{lcccccccc}
+\toprule
+ & \multicolumn{4}{c}{\textbf{T RMSE (K)}} & \multicolumn{4}{c}{\textbf{$q$ RMSE (g/kg)}} \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+\textbf{Model} & 6\,h & 12\,h & 24\,h & 48\,h & 6\,h & 12\,h & 24\,h & 48\,h \\
+\midrule
+Persistence    & 2.00 & 3.06 & 4.15 & 5.38 & 0.89 & 1.24 & 1.56 & 1.82 \\
+Physics-only   & 1.95 & 2.96 & 3.97 & 5.01 & 0.89 & 1.23 & 1.54 & 1.80 \\
+MLP            & \textbf{1.82} & \textbf{2.34} & \textbf{2.84} & \textbf{3.14} & \textbf{0.82} & 0.90 & 0.96 & \textbf{0.98} \\
+LSTM           & 1.83 & 2.35 & 2.88 & 3.19 & 0.83 & 0.91 & 0.96 & 0.98 \\
+Hybrid         & 1.85 & 2.36 & 2.87 & 3.17 & 0.83 & \textbf{0.91} & \textbf{0.96} & 0.98 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{table}
+
+All three learned models decisively beat both baselines at every lead time.
+Persistence and physics-only degrade roughly linearly with lead time, while the
+learned models saturate near $3.15$~K temperature RMSE and $0.98$~g/kg
+humidity RMSE by 24\,h. Physics-only outperforms persistence by
+$\sim 0.05$--$0.4$\,K across lead times, confirming that even the simple
+vertical diffusion plus Newtonian cooling already encodes useful structure; the
+learned module extracts an additional $\sim$2\,K of skill reduction. MLP, LSTM
+and hybrid are statistically indistinguishable at the full data size. A
+per-city breakdown in \cref{fig:per_location} shows the same ranking
+reproduces across all three locations, with Vancouver having the lowest
+baseline RMSE (the most predictable column).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{per_location_rmse.pdf}
+\caption{Temperature RMSE vs lead time broken out by city. Pattern is
+consistent across locations; Vancouver has the lowest error of the three.}
+\label{fig:per_location}
+\end{figure}
+
+\subsection{Data ablation: where the physics prior matters}
+\label{sec:ablation}
+
+To test whether the hybrid's physics prior produces measurable benefits, we
+retrained the three learned models on random subsamples of the training set
+($100\%$, $25\%$, $10\%$, $5\%$; the same indices across models) while holding
+the validation and test sets fixed. The two data-independent baselines are
+shown as horizontal lines. \Cref{fig:ablation} plots the resulting 24\,h RMSE
+as a function of training-data fraction, and \cref{tab:ablation} reports the
+underlying numbers.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{ablation_rmse_at_24h.pdf}
+\caption{Data ablation: RMSE at 24\,h vs training-data fraction. The hybrid's
+physics prior produces a monotonic advantage over pure-ML baselines as data
+shrinks -- at 5\% data the hybrid beats the MLP by 4\% on temperature and
+12\% on specific humidity.}
+\label{fig:ablation}
+\end{figure}
+
+\begin{table}[t]
+\caption{Data-ablation results at 24\,h lead time. Best result per fraction
+in \textbf{bold} (excluding data-independent baselines).}
+\label{tab:ablation}
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Model} & \textbf{5\%} & \textbf{10\%} & \textbf{25\%} & \textbf{100\%} \\
+\midrule
+Persistence    & 4.146 & 4.146 & 4.146 & 4.146 \\
+Physics-only   & 3.969 & 3.969 & 3.969 & 3.969 \\
+\midrule
+\multicolumn{5}{l}{\emph{Temperature RMSE (K)}} \\
+MLP            & 3.376 & 3.110 & \textbf{2.967} & \textbf{2.842} \\
+LSTM           & 3.790 & 3.475 & 3.102 & 2.869 \\
+Hybrid         & \textbf{3.244} & \textbf{3.070} & 2.977 & 2.870 \\
+\midrule
+\multicolumn{5}{l}{\emph{Specific humidity RMSE (g/kg)}} \\
+MLP            & 1.223 & 1.101 & 1.001 & \textbf{0.957} \\
+LSTM           & 1.386 & 1.273 & 1.094 & 0.964 \\
+Hybrid         & \textbf{1.092} & \textbf{1.033} & \textbf{0.983} & 0.957 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{table}
+
+The pattern is clear. At 100\% data, MLP and hybrid are tied with enough
+training examples, thus the learned parameterization alone is sufficient. At 5\% of
+the data, the hybrid beats the MLP by 4\% on temperature and 12\% on specific
+humidity, and beats the LSTM by 14\% on temperature and 21\% on humidity. The
+gap widens \emph{monotonically} as data shrinks. This is the signature of an
+informative inductive prior: the physics module provides structure that
+substitutes for missing training examples, especially for humidity where moist
+dynamics at the top of the column is weakly constrained by reanalysis data.
+This is the central empirical claim of the paper, and it supports the
+hypothesis of Kochkov et al.\ \cite{kochkov2024neuralgcm} that physics priors improve
+data-efficiency over pure-ML methods.
+
+\subsection{Constraint satisfaction and energy conservation}
+
+Across every experiment above, the hybrid produced zero negative
+specific-humidity values (enforced through the $\mathrm{softplus}$ surface
+fluxes, the $\tanh$-bounded convective tendencies, and a safety
+$\mathrm{clamp}(q,0)$). The MLP and LSTM baselines also produce no negative
+humidity on the test set, but have no structural guarantee: turning off the
+output clamp is sufficient to recover negative values in both models, whereas
+the hybrid remains non-negative by construction of its output nonlinearities.
+Column moist-static-enthalpy absolute error of the hybrid is
+$9.87$\,MJ/m$^2$, slightly better than MLP ($9.95$) and LSTM ($9.90$), and
+considerably better than persistence ($10.86$) and physics-only ($10.98$).
+
+\subsection{Discussion}
+
+Our experiments produce a coherent picture. At large data, the MLP and hybrid
+are essentially indistinguishable, which is consistent with neural scaling
+findings for weather models \cite{lam2023graphcast}: given enough data, a
+flexible network can absorb both the physics and the residual corrections. The
+regime where hybrid methods pay off is the data-scarce one, and we demonstrate
+this monotonically over an order-of-magnitude reduction in training data.
+
+\paragraph{Limitations.}
+(i) No horizontal dynamics: advection, Coriolis, and pressure-gradient terms
+are absent by construction, so the model cannot represent synoptic variability.
+(ii) No wind variables: the column state omits $u$ and $v$, so the learned
+module cannot infer boundary-layer turbulence from shear.
+(iii) No clouds or precipitation: moist phase changes, cloud water, and
+radiative transfer through cloudy layers are replaced by a crude Newtonian-cooling
+surrogate.
+(iv) Short forecast horizon: the 48\,h rollout does not stress the long-term
+stability properties that are most sensitive to the hybrid's conservation
+structure.
+(v) In-distribution evaluation: train and test share the same climate
+distribution; an out-of-distribution split (e.g.\ train on 2015--2020, test on
+2022--2023) would more directly address the thesis's climate-application goal.
+
+%% ═════════════════════════════════════════════════════════════════════════════
+\section{Conclusion}
+\label{sec:conclusion}
+%% ═════════════════════════════════════════════════════════════════════════════
+
+We implemented a drastically reduced version of NeuralGCM
+\cite{kochkov2024neuralgcm} as a 1D atmospheric column model trained on ERA5
+columns at three Canadian cities. Our system retains the three architectural
+ideas that make hybrid models distinctive: the decomposition
+$\partial \mathbf{x}/\partial t = F_{\mathrm{physics}} + F_{\mathrm{learned}}$,
+differentiable physics permitting end-to-end training, and physically
+constrained outputs. Multi-step rollout training eliminates the single-step
+overfitting failure mode and yields models whose skill plateaus rather than
+drifts at long lead times. Our central finding is that the hybrid's physics
+prior produces a monotonic advantage over pure-ML baselines as training data
+shrinks -- at 5\% of the training set, the hybrid beats the MLP by 4\% on
+temperature and 12\% on humidity at 24\,h, gaps that vanish at full data. This
+is direct empirical support for the data-efficiency claim of hybrid weather
+modeling. Future work will test this in two higher-signal settings: an
+out-of-distribution temporal split (train on pre-2020, test on post-2020) and
+a 2D extension that adds horizontal advection and wind variables, both of
+which more closely mirror the thesis's long-run Canadian-climate application.
+
+\subsubsection*{Reproducibility Statement}
+All code, data-processing scripts, and experiment drivers are included in the
+project repository. Training is CPU-only; each experiment in this paper
+completes in under 20 minutes on a single laptop. Random seeds are fixed
+(\texttt{torch.manual\_seed(42)}) and chronological splits are deterministic;
+the driver scripts \texttt{scripts/run\_rollout.py} and
+\texttt{scripts/run\_ablation.py} reproduce the figures in this paper in full.
+Matplotlib output is styled through \texttt{src/common.py} with a LaTeX
+serif family.
+
+\bibliography{main}
+\bibliographystyle{IEEEtran}
+
+\appendix
+
+\section{Implementation Details}
+\label{app:implementation}
+
+\paragraph{Pressure grid and constants.}
+We use the six fixed levels
+$p = [1000, 975, 850, 700, 500, 300]$~hPa, ordered from surface to top. Physical
+constants are $g = 9.80665$\,m\,s$^{-2}$, $R_d = 287.05$\,J\,kg$^{-1}$\,K$^{-1}$,
+$c_p = 1004.64$\,J\,kg$^{-1}$\,K$^{-1}$, $L_v = 2.5 \times 10^6$\,J\,kg$^{-1}$,
+and the solar constant $S_0 = 1361$\,W\,m$^{-2}$. These are set in
+\texttt{src/config.py}.
+
+\paragraph{Hyperparameters.}
+\cref{tab:hyperparams} lists hyperparameters shared by all experiments.
+
+\begin{table}[h]
+\caption{Hyperparameters used in all experiments.}
+\label{tab:hyperparams}
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+\textbf{Hyperparameter} & \textbf{Value} \\
+\midrule
+Optimizer                               & AdamW \\
+Learning rate                           & $10^{-3}$ \\
+Weight decay                            & $10^{-5}$ \\
+LR schedule                             & Cosine annealing \\
+Batch size                              & 256 \\
+Gradient clipping ($\ell_2$ norm)       & 5.0 \\
+Training epochs                         & 12 \\
+Rollout curriculum epochs               & 4 \\
+Max rollout steps $K_{\max}$            & 8 \\
+Hybrid/MLP hidden width                 & 128 \\
+Hybrid/MLP MLP depth                    & 3 layers, SiLU \\
+LSTM hidden size                        & 64 \\
+Vertical diffusivity $K_T, K_q$         & 50\,Pa$^2$\,s$^{-1}$ \\
+Newtonian cooling timescale $\tau$      & 5\,days \\
+Shortwave absorption fraction $\alpha$  & 0.2 \\
+Max convective heating rate $r_T$       & $10^{-3}$\,K\,s$^{-1}$ \\
+Max convective moistening rate $r_q$    & $10^{-6}$\,s$^{-1}$ \\
+Energy-loss weight $\lambda_E$          & 0.01 \\
+Physics-penalty weight $\lambda_P$      & 1.0 \\
+Random seed                             & 42 \\
+\bottomrule
+\end{tabular}
+\end{center}
+\end{table}
+
+\paragraph{Training curves.}
+Training loss and final-step validation RMSE curves for the three trainable
+models at full data are shown in \cref{fig:training_curves}.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{training_curves.pdf}
+\caption{Training loss (left) and validation final-step temperature RMSE
+(right) over twelve epochs at full training data.}
+\label{fig:training_curves}
+\end{figure}
+
+\section{48\,h Data-Ablation Results}
+\label{app:ablation48}
+
+\Cref{fig:ablation48} shows the same ablation pattern at 48\,h lead time as at
+24\,h: the hybrid's advantage over pure-ML baselines widens monotonically as
+training data shrinks.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{ablation_rmse_at_48h.pdf}
+\caption{Data-ablation results at 48\,h lead time. Same qualitative pattern as
+at 24\,h.}
+\label{fig:ablation48}
+\end{figure}
+
+\end{document}

@@ -1,0 +1,6 @@
+torch>=2.0
+numpy
+xarray
+netcdf4
+matplotlib
+tqdm
